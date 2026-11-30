@@ -230,7 +230,7 @@
 
 <div id="loading-overlay" style="position:fixed;inset:0;background:#fff;z-index:10000;display:none;flex-direction:column;align-items:center;justify-content:center;">
   <div id="loading-title" style="font-size:1.5rem;font-weight:700;color:#1e293b;margin-bottom:10px;">Loading Survey</div>
-  <p id="loading-guidance" role="status" style="max-width:650px;padding:16px 24px;text-align:center;background:#eff6ff;border-left:4px solid #2563eb;line-height:1.6;"><strong>Please keep this page open.</strong><br>We retry automatically. Do not refresh or open another survey tab while waiting.</p>
+  <p id="loading-guidance" role="status" style="max-width:650px;padding:16px 24px;text-align:center;background:#eff6ff;border-left:4px solid #2563eb;line-height:1.6;">Keep this page open. It will continue automatically.</p>
   <div id="loading-spinner" style="width:40px;height:40px;border:5px solid rgba(37,99,235,0.2);border-top-color:#2563eb;border-radius:50%;animation:spin 1s linear infinite;"></div>
   <div id="loading-error" style="display:none;margin-top:20px;color:#ef4444;font-weight:600;max-width:760px;text-align:center;padding:0 24px;"></div>
   <button id="loading-reload" type="button" style="display:none;margin-top:18px;padding:12px 22px;">Retry</button>
@@ -266,6 +266,7 @@
       <button class="btn-decline" id="btn-disagree" type="button">I Disagree (Exit Survey)</button>
       <button id="btn-agree" data-next="1" type="button">I Agree (Start Survey) ▶</button>
     </div>
+    <p>Opened this link after finishing the study? <button id="previous-visit" type="button">Check my earlier response</button></p>
   </div>
 
   <div id="page-1" class="page">
@@ -396,9 +397,9 @@
 (function() {
   'use strict';
 
-  const SURVEY_BUILD='v5-20261117-worker-17';
+  const SURVEY_BUILD='v5-20261117-worker-17b';
   // Frontend revision: local-test-recovery-20261104 (backend protocol unchanged).
-  const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxNWHBSgl4Hs8jrQB8r7atRg7sSQXvJVPSKp3zbS5bX3cZCnHcj6Asd7YEXRUKIyo4u/exec';
+  const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzsOxY6cDkGBjAmCNNOougHioAdjNy4rnu9uBWC_a91TeM1On1l24SP3FCvrT3uQ-ok/exec';
   const BATCH_SIZE = 5;
   const QC_AFTER_PAIR_INDEX = BATCH_SIZE - 1; // after all five main image pairs
   const ATTRIBUTES = ['Safe', 'Lively', 'Beautiful', 'Wealthy', 'Boring', 'Depressing'];
@@ -631,6 +632,26 @@
     }
   }
 
+  // Only an actual edit can schedule a renewal. Idle tabs, reloads and status polls send none.
+  var lastActivitySent=0,activityTimer=0,lastEditAt=0;
+  function sendAnswerActivity(){
+    activityTimer=0;
+    if(!assignedBatch || !lastEditAt || Date.now()-lastEditAt>300000)return;
+    var body=new URLSearchParams({transport:'answer_activity',worker_id:getProlificPid(),
+      request_id:assignedBatch.assignment_request_id,batch_id:assignedBatch.batch_id,group_id:assignedBatch.group_id||getQueryParam('group_id')||'G1',
+      study_id:getQueryParam('STUDY_ID')||'',session_id:getQueryParam('SESSION_ID')||''});
+    lastActivitySent=Date.now();
+    window.fetch(APPS_SCRIPT_URL,{method:'POST',mode:'no-cors',body:body}).catch(function(){});
+  }
+  function onAnswerEdit(event){
+    if(!event.isTrusted || !assignedBatch || !event.target.closest('input,select,textarea,[data-qc-answer],.meter-point'))return;
+    lastEditAt=Date.now();
+    if(!activityTimer)activityTimer=setTimeout(sendAnswerActivity,Math.max(0,lastActivitySent+300000-lastEditAt));
+  }
+  document.addEventListener('input',onAnswerEdit);
+  document.addEventListener('change',onAnswerEdit);
+  document.addEventListener('click',function(e){if(e.target.closest('[data-qc-answer],.meter-point'))onAnswerEdit(e);});
+
   function saveProgress() {
     if (!assignedBatch) return;
     try {
@@ -765,6 +786,7 @@
   });
 
   function showLoading(title) {
+    q('#loading-guidance').textContent = 'Keep this page open. It will continue automatically.';
     q('#loading-guidance').style.display = 'block';
     q('#loading-spinner').style.display = 'block';
     q('#loading-error').style.color = '#ef4444';
@@ -808,6 +830,10 @@
       settled = true;
       clearTimeout(timeoutTimer);
       cleanup();
+      if(options.onRetry)options.onRetry(reason);
+      if(options.maxRetries!==undefined && retryCount>=options.maxRetries){
+        callback({status:'busy',code:'LOOKUP_UNAVAILABLE'});return;
+      }
       {
         var exponential = Math.min(500 * Math.pow(1.4, Math.min(retryCount,10)), 3000);
         var requested = parseInt(serverDelay, 10);
@@ -843,7 +869,7 @@
     waitingForAssignmentAfterDemographics = false;
     q('#loading-title').textContent = 'No places available right now';
     q('#loading-spinner').style.display = 'none';
-    q('#loading-error').textContent = 'All questionnaire places are currently filled or reserved by other participants.\n\nYou can go back to Prolific and select Return for this study. You do not need to wait here.';
+    q('#loading-error').textContent = 'All questionnaire places are currently filled or reserved. Check this submission on Prolific. If you already finished it, leave its status as it is. If this is a new, active submission you cannot start, you can return that submission.';
     q('#loading-error').style.color = '#475569';
     q('#loading-error').style.whiteSpace = 'pre-line';
     q('#loading-error').style.display = 'block';
@@ -857,6 +883,16 @@
     if(!checkStudyEntry())return;
     if(!clientStorage.available()){showLoadingFailure('Your browser cannot save survey progress. Please enable site storage or use another browser before starting.');return;}
     assignmentRequestInFlight = true;
+    var requestStarted = Date.now();
+    var requestReceived = false;
+    var processing = false;
+    function showAssignmentWait() {
+      var view = waitMessage('assign', requestReceived, processing, navigator.onLine === false, Date.now() - requestStarted);
+      q('#loading-title').textContent = view.title;
+      q('#loading-guidance').textContent = view.detail;
+    }
+    showAssignmentWait();
+    var assignmentTimer = setInterval(showAssignmentWait, 5000);
     markAssignmentPending();
 
     var workerId = getProlificPid();
@@ -866,6 +902,7 @@
 
 
     function receivedAssignment(data) {
+      clearInterval(assignmentTimer);
       assignmentRequestInFlight = false;
       var returned={worker:data&&data.worker_id,request:data&&data.assignment_request_id,batch:data&&data.batch_id,submission:data&&data.submission_id,group:data&&data.group_id,study:data&&data.study_id,session:data&&data.session_id};
       diag('assign_result',Object.assign({},data&&data.diagnostic_server||{},{code:data&&data.code||data&&data.status||'EMPTY_REPLY',request_identity:expected,response_identity:returned}));
@@ -873,14 +910,29 @@
         showPreviousParticipation();
         return;
       }
+      if(data && data.code==='HISTORY_NEEDS_REVIEW'){showEarlierResponse(null);return;}
+        if(data && (data.code==='ASSIGNMENT_EXPIRED' || data.code==='ASSIGNMENT_RELEASED' || data.code==='QUEUE_PAYLOAD_READ_FAILED')){
+        hideLoading();
+        var panel=q('#main-container');panel.textContent='';
+        var title=document.createElement('h2'),description=document.createElement('p');
+        title.textContent=data.code==='ASSIGNMENT_RELEASED'?'This reservation was released':
+          data.code==='ASSIGNMENT_EXPIRED'?'This reservation has expired':'We could not open this questionnaire';
+        description.textContent=data.message;panel.append(title,description);return;
+      }
+      if(data && data.code==='STUDY_CLOSED'){
+        hideLoading();
+        q('#main-container').innerHTML='<div style="max-width:720px;margin:60px auto"><h2>This study is closed to new responses</h2><p>No new questionnaire was started. If you completed the study earlier, you can close this tab and leave your Prolific submission as it is.</p></div>';
+        return;
+      }
       if(data&&data.code==='CLIENT_UPDATE_REQUIRED'){showLoadingFailure(data.message);q('#loading-reload').onclick=function(){window.location.reload();};return;}
-      if(data&&data.code==='STUDY_NOT_READY'){assignmentPoolFull=true;showLoadingFailure('This study is being updated. Please go back to Prolific and select Return.');q('#loading-reload').textContent='Back to Prolific';return;}
+      if(data&&data.code==='STUDY_NOT_READY'){assignmentPoolFull=true;showLoadingFailure('This questionnaire is being updated. If you completed the study earlier, leave your Prolific submission as it is.');q('#loading-reload').textContent='Back to Prolific';return;}
       if (data && data.code === 'NO_TASKS') {
         showStudyFull();
         return;
       }
       if (data && data.status === 'finished' && data.json_saved === true && data.receipt_verified === true) {
-        showRecoveredSubmissionComplete(data);
+        if(isAnonymousLocalTest())showRecoveredSubmissionComplete(data);
+        else showEarlierResponse(data);
         return;
       }
       if (data && data.status === 'ok') {
@@ -921,9 +973,13 @@
       }
       showLoadingFailure('Server Error' + (data && data.code ? ' [' + data.code + ']' : '') + ': ' + ((data && (data.error || data.message)) || 'No five-pair assignment is available.'));
     }
-    runQueuedRequest({endpoint:APPS_SCRIPT_URL,kind:'assign',input:{worker_id:workerId,request_id:requestId,group_id:expected.group,study_id:expected.study,session_id:expected.session,frontend_build:SURVEY_BUILD},
+    runQueuedRequest({endpoint:APPS_SCRIPT_URL,kind:'assign',input:{worker_id:workerId,request_id:requestId,group_id:expected.group,study_id:expected.study,session_id:expected.session,frontend_build:SURVEY_BUILD,check_entry:'1'},
       validate:function(r){return r.status==='finished'||assignmentMatches(r,expected);},onComplete:receivedAssignment,onTerminal:receivedAssignment,
-      onState:function(stage,r){if(r.queue||stage==='confirming'){q('#loading-error').textContent='Your request has been received. We are preparing your questionnaire. Please keep this page open; do not refresh or open another survey tab.';q('#loading-error').style.display='block';}}});
+      onState:function(stage, reply) {
+        if (reply.request_received || reply.queue) requestReceived = true;
+        if (reply.queue) processing = reply.queue.state === 'processing';
+        showAssignmentWait();
+      }});
   }
 
   function getDriveImageCandidates(fileId) {
@@ -1650,23 +1706,50 @@ function runQueuedRequest(config) {
   var input=JSON.parse(JSON.stringify(config.input)),m=input.meta||{},d=input.demographics||{};
   var identity={worker_id:input.worker_id||d.id||'',request_id:input.request_id||m.assignmentRequestId||'',batch_id:input.batch_id||m.batchId||'',submission_id:input.submission_id||m.submissionId||'',group_id:input.group_id||m.groupId||'G1',study_id:input.study_id||m.studyId||'',session_id:input.session_id||m.sessionId||''};
   var stopped=false,pollTimer,requestTimer,script,callback='',inQuery=false,lastSend=-Infinity,lastWake=-Infinity,accepted=false;
+  var recoveryAfter = 0, postGraceUntil = 0;
+  var firstSubmitTransportFailed = false;
+  function retrySpread() { return 300 + Math.floor(Math.random() * 700); }
   var testFaults=config.testFaults||{},requestDropped=false,statusDropped=false;
-  var stats={startedAt:Date.now(),posts:0,directPosts:0,statusRequests:0,rpcReports:0,rpcHistory:[],queueHistory:[],injectedRequestDrops:0,injectedStatusDrops:0,lastCode:''};
+  var stats={startedAt:Date.now(),posts:0,directPosts:0,statusRequests:0,rpcReports:0,intakeReasons:{},firstReceiptAt:null,assignmentRecoveries:0,wakes:0,queueHistory:[],injectedRequestDrops:0,injectedStatusDrops:0,lastCode:''};
   function emit(stage,r){stats.lastCode=r&&r.code||stage;if(config.diagnostics)config.diagnostics.event('save_result',{code:stats.lastCode,queue:r&&r.queue});if(config.onState)config.onState(stage,r||{},Object.assign({},stats));}
   function cleanQuery(){clearTimeout(requestTimer);if(script)script.remove();script=null;inQuery=false;if(callback){var old=callback;window[old]=function(){};setTimeout(function(){delete window[old];},60000);callback='';}}
   function stop(){stopped=true;clearTimeout(pollTimer);cleanQuery();window.removeEventListener('online',resume);document.removeEventListener('visibilitychange',resume);}
-  function send(wake){
-    if(stopped)return;var now=Date.now();if(wake){if(now-lastWake<15000)return;lastWake=now;}else{if(now-lastSend<15000)return;lastSend=now;stats.posts++;stats.directPosts++;}
-    if(!wake&&testFaults.dropFirstRequest&&!requestDropped){requestDropped=true;stats.injectedRequestDrops++;emit('reconnecting',{code:'INJECTED_REQUEST_DROP'});return;}
-    var body=new URLSearchParams({transport:wake?'queue_wake':'queue_request',kind:config.kind,payload:JSON.stringify(wake?identity:input)});
+  function send(wake, minResendMs = 15000){
+    if(stopped)return;var now=Date.now();if(wake){if(now-lastWake<8000)return;lastWake=now;stats.wakes++;}else{if(now-lastSend<minResendMs)return;lastSend=now;stats.posts++;stats.directPosts++;}
+    if (!wake && config.kind === 'submit' && stats.posts === 2) stats.firstRetryAt = now;
+    var firstSubmit = !wake && config.kind === 'submit' && stats.posts === 1;
+    if(!wake&&testFaults.dropFirstRequest&&!requestDropped){requestDropped=true;stats.injectedRequestDrops++;if(firstSubmit)firstSubmitTransportFailed=true;emit('reconnecting',{code:'INJECTED_REQUEST_DROP'});return;}
+    if (!wake && config.kind === 'assign') postGraceUntil = now + 10000;
+    var body=new URLSearchParams({transport:wake?'queue_wake':'queue_request',kind:config.kind,reply:'ack',payload:JSON.stringify(wake?identity:input)});
     // Opaque fetch completion is never interpreted as server acceptance.
-    try{window.fetch(config.endpoint,{method:'POST',mode:'no-cors',credentials:'omit',body:body}).catch(function(){if(!stopped)emit('reconnecting',{code:'CONNECTION_RETRY'});});}
-    catch(error){emit('reconnecting',{code:'CONNECTION_RETRY'});}
+    function settled() {
+      if (wake || lastSend !== now || !postGraceUntil) return;
+      var deadline = postGraceUntil;
+      postGraceUntil = 0;
+      if (recoveryAfter && !stopped && !inQuery && Date.now() < deadline) {
+        recoveryAfter = Math.min(deadline, Date.now() + retrySpread());
+        schedule(recoveryAfter - Date.now());
+      }
+    }
+    function failed() {
+      if (firstSubmit) firstSubmitTransportFailed = true;
+      settled();
+      if (!stopped) emit('reconnecting',{code:'CONNECTION_RETRY'});
+    }
+    try { window.fetch(config.endpoint,{method:'POST',mode:'no-cors',credentials:'omit',body:body}).then(settled,failed); }
+    catch(error) { failed(); }
   }
   function schedule(ms){clearTimeout(pollTimer);if(!stopped)pollTimer=setTimeout(query,ms);}
-  function accept(r){
+  function accept(r, wasRecovery, checkedAfterFirstFailure){
     if(stopped)return;
-    stats.rpcReports++;if(r.queue){stats.queueHistory.push(Object.assign({observed_at:Date.now()},r.queue));if(stats.queueHistory.length>100)stats.queueHistory.shift();}
+    stats.rpcReports++;
+    if (r.capacity) {
+      if (!stats.capacity) stats.capacity = {first:r.capacity};
+      stats.capacity.last = r.capacity;
+    }
+    if (r.intake_reason) stats.intakeReasons[r.intake_reason] = (stats.intakeReasons[r.intake_reason] || 0) + 1;
+    if (r.queue && stats.firstReceiptAt === null) stats.firstReceiptAt = Date.now();
+    if(r.queue){stats.queueHistory.push(Object.assign({observed_at:Date.now()},r.queue));if(stats.queueHistory.length>100)stats.queueHistory.shift();}
     if(r.performance&&config.onTiming)config.onTiming(r.performance,r.code||r.status);
     if(r.diagnostic_server&&r.diagnostic_server.performance&&config.onTiming)config.onTiming(r.diagnostic_server.performance,r.code||r.status);
     if(r.status==='ok'||r.status==='finished'){
@@ -1677,23 +1760,53 @@ function runQueuedRequest(config) {
     }
     if(r.status==='qc_fail'||(r.status==='error'&&!r.retryable)){stop();if(config.onTerminal)config.onTerminal(r,Object.assign({},stats));return;}
     if(r.request_received||r.payload_received||r.queue)accepted=true;
+    if (r.code === 'REQUEST_NOT_RECEIVED' && config.kind === 'assign') accepted = false;
+    if (accepted) recoveryAfter = postGraceUntil = 0;
     emit(accepted?'confirming':'connecting',r);
-    if(r.code==='REQUEST_NOT_RECEIVED'){accepted=false;send(false);}
+    if (!accepted && config.kind === 'assign' && (wasRecovery || r.assignment_recovery === true)) {
+      // Let an unresolved first POST finish its lock wait. A known refusal or
+      // completed transport can be recovered immediately on the next attempt.
+      var delay = retrySpread();
+      if (r.intake_reason === 'QUEUE_CAPACITY_BUSY') delay += 6000;
+      else if (wasRecovery && r.code !== 'QUEUE_INTAKE_BUSY') delay += 2500;
+      if (wasRecovery || r.intake_reason) postGraceUntil = 0;
+      recoveryAfter = Math.max(Date.now() + delay, postGraceUntil);
+      schedule(recoveryAfter - Date.now());
+      return;
+    }
+    if (!accepted && r.code === 'REQUEST_NOT_RECEIVED') {
+      // A transport error alone is ambiguous. Allow one immediate retry only
+      // after a fresh status check also finds no durable submission.
+      var fastRetry = checkedAfterFirstFailure && stats.posts === 1 && !r.intake_reason && navigator.onLine !== false;
+      if (fastRetry) send(false, 0);
+      else send(false, r.intake_reason === 'QUEUE_INTAKE_BUSY' ? 6000 : 15000);
+    }
     else if(r.needs_worker)send(true);
-    schedule(2500);
+    var waiting=r.code==='SERVER_REQUEST_QUEUED' && r.queue && r.queue.state==='waiting' && !r.needs_worker;
+    schedule(waiting ? Math.min(6500,Math.max(2500,Number(r.retry_after_ms)||2500)) : 2500);
   }
   function query(){
-    if(stopped||inQuery)return;inQuery=true;stats.statusRequests++;
+    if(stopped||inQuery)return;
+    var recovery = recoveryAfter > 0;
+    if (recovery && Date.now() < recoveryAfter) { schedule(recoveryAfter-Date.now()); return; }
+    inQuery=true;
+    if (recovery) stats.assignmentRecoveries++; else stats.statusRequests++;
+    var checkedAfterFirstFailure = firstSubmitTransportFailed;
     callback='queue_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2);var settled=false;
-    function finish(r){if(settled||stopped)return;settled=true;cleanQuery();try{accept(r);}catch(error){emit('reconnecting',{code:'STATUS_RETRY'});schedule(3000);}}
+    function finish(r){if(settled||stopped)return;settled=true;cleanQuery();try{accept(r,recovery,checkedAfterFirstFailure);}catch(error){emit('reconnecting',{code:'STATUS_RETRY'});schedule(3000);}}
     window[callback]=finish;if(testFaults.dropFirstStatus&&!statusDropped){statusDropped=true;stats.injectedStatusDrops++;setTimeout(function(){finish({status:'pending',code:'INJECTED_STATUS_DROP'});},50);return;}script=document.createElement('script');
-    script.src=config.endpoint+'?'+new URLSearchParams(Object.assign({action:'queue_status',kind:config.kind,callback:callback},identity));
+    var params=Object.assign({action:recovery?'recover_assignment':'queue_status',kind:config.kind,callback:callback},identity);
+    if (recovery) {
+      params.frontend_build=input.frontend_build;
+      if(input.check_entry) params.check_entry=input.check_entry;
+    }
+    script.src=config.endpoint+'?'+new URLSearchParams(params);
     script.onerror=function(){finish({status:'pending',code:'STATUS_RETRY'});};
     requestTimer=setTimeout(function(){finish({status:'pending',code:'STATUS_RETRY'});},15000);document.body.appendChild(script);
   }
-  function resume(){if(!document.hidden&&!stopped){if(!accepted)send(false);query();}}
+  function resume(){if(!document.hidden&&!stopped){if(config.kind==='assign' && !accepted && !recoveryAfter)send(false);query();}}
   window.addEventListener('online',resume);document.addEventListener('visibilitychange',resume);
-  send(false);schedule(5000);
+  send(false);schedule(2500);
   return {stop:stop,metrics:function(){return Object.assign({},stats);}};
 }
 function runSubmissionController(config) {
@@ -1702,25 +1815,47 @@ function runSubmissionController(config) {
     validate:function(r){return r.status==='ok'&&r.json_saved===true&&r.receipt_verified===true&&r.batch_id===m.batchId&&r.submissionId===m.submissionId&&!!verifiedCompletionURL(r,{worker:worker,request:m.assignmentRequestId,batch:m.batchId,submission:m.submissionId,group:m.groupId||'G1',study:m.studyId||'',session:m.sessionId||''},config.endpoint);}});
 }
 
+function waitMessage(kind, received, processing, offline, elapsed) {
+  var saving = kind === 'submit';
+  var title, detail;
+  if (offline) {
+    title = received && saving ? 'Your answers have reached us' : 'Waiting for your connection';
+    detail = 'Keep this tab open. We’ll continue automatically when you’re back online.';
+  } else if (saving) {
+    title = received ? 'Your answers have reached us' : 'Sending your answers';
+    detail = received && processing ? 'We’re confirming that your response is saved. ' : '';
+    detail += 'Keep this tab open. Once your answers are confirmed, we’ll take you back to Prolific.';
+  } else {
+    title = processing ? 'Preparing your image pairs' : 'Preparing your questionnaire';
+    detail = received ? 'We have your request. Your questionnaire will open automatically.' :
+      'Keep this tab open while we connect.';
+  }
+  if (elapsed >= 90000) {
+    detail += ' This is taking longer than usual. If you need help, you can message the researcher through Prolific while keeping this tab open.';
+  }
+  return {title:title, detail:detail};
+}
+
 var activeSubmissionController=null;
   function submitViaResultPage(payload) {
     if(activeSubmissionController)return;
+    q('#submit-overlay').classList.add('show');
     if(surveyDiagnostics){surveyDiagnostics.setIdentity({batch:payload.meta.batchId,request:payload.meta.assignmentRequestId,submission:payload.meta.submissionId});surveyDiagnostics.setStage('saving');}
-    var saveQueue=null,payloadReceived=false;
-    q('#submit-overlay-title').textContent='Submitting…';
-    q('#submit-overlay-spinner').style.display='block';
+    var payloadReceived = false, processing = false, started = Date.now();
+    q('#submit-overlay-title').textContent = 'Submitting your response';
+    q('#submit-overlay-spinner').style.display = 'block';
     function renderSaveWait() {
-      var offline=navigator.onLine===false,waiting=saveQueue&&saveQueue.state==='waiting';
-      q('#submit-overlay-message').textContent=offline?'Connection interrupted — answers not yet confirmed':waiting?'Waiting for your turn':payloadReceived?'Answers received — checking the saved file':'Connecting to the saving service';
-      var stage=offline?'Reconnect to the internet and keep this tab open. Your answers are kept in this browser.':waiting?('Your place in line is kept. '+(saveQueue.ahead>0?'At the last check, '+saveQueue.ahead+' requests were ahead of yours.':'Your request is next or is being processed.')):payloadReceived?'Your answers have reached the server. We are checking that the response file was saved correctly.':'We will confirm when your answers have been received and saved.';
-      q('#submit-overlay-status').textContent=stage+'\n\nPlease keep this page open. Do not refresh, close this tab, or submit again. The page checks progress automatically.\n\nAvoid selecting Return on Prolific while saving. After saving is confirmed, we will return you to Prolific.';
+      var view = waitMessage('submit', payloadReceived, processing, navigator.onLine === false, Date.now() - started);
+      var heading = q('#submit-overlay-message'), detail = q('#submit-overlay-status');
+      if (heading.textContent !== view.title) heading.textContent = view.title;
+      if (detail.textContent !== view.detail) detail.textContent = view.detail;
     }
-    var waitTimer=setInterval(renderSaveWait,1000);
+    renderSaveWait();
+    var waitTimer = setInterval(renderSaveWait, 5000);
     activeSubmissionController=runSubmissionController({endpoint:APPS_SCRIPT_URL,payload:payload,diagnostics:surveyDiagnostics,
       onState:function(stage,result){
-        if(result&&result.queue)saveQueue=result.queue;
-        if(result&&result.payload_received)payloadReceived=true;
-        if(saveQueue&&saveQueue.state==='accepted')payloadReceived=true;
+        if (result.payload_received === true) payloadReceived = true;
+        if (result.queue) processing = result.queue.state === 'processing';
         q('#submit-overlay').classList.add('show');
         renderSaveWait();
       },
@@ -1734,6 +1869,8 @@ var activeSubmissionController=null;
         clearInterval(waitTimer);
         if(surveyDiagnostics)surveyDiagnostics.setStage('terminal');
         activeSubmissionController=null;
+        if(result.code==='CHECK_EARLIER_RESPONSE'){checkEarlierVisit(null);return;}
+        if(result.code==='HISTORY_NEEDS_REVIEW'){showEarlierResponse(null);return;}
         if(isAnonymousLocalTest()) {showLocalTestOptions('The previous internal submission could not be recovered ('+(result.code||result.status)+'). Its browser answers are kept. You can start a new internal test after checking the old test.');return;}
         q('#submit-overlay-title').textContent='Submission needs attention';
         q('#submit-overlay-spinner').style.display='none';
@@ -1748,7 +1885,7 @@ var activeSubmissionController=null;
     q('#main-container').innerHTML = '<div style="max-width:720px;margin:60px auto;text-align:center">' +
       '<h2>You have already participated in this research</h2>' +
       '<p>Your earlier response belongs to a different study or session. You cannot complete this study again.</p>' +
-      '<p>Please return the current submission on Prolific. Do not mark it as completed.</p>' +
+      '<p>If you opened an old link and your submission is already Awaiting review or Approved, you can close this tab. Only return a newly started, separate submission that you cannot complete.</p>' +
       '<a href="https://app.prolific.com/studies">Go to Prolific</a></div>';
   }
 
@@ -1761,6 +1898,11 @@ function verifiedCompletionURL(receipt,identity,endpoint) {
     var url=new URL(receipt.completion_url),internal=/^(anon-|MANUAL_TEST_|STRESS_TAB_|LOCAL_TAB_)/.test(identity.worker);
     if(internal) {
       if(url.origin!==new URL(endpoint).origin||url.searchParams.get('action')!=='internal_complete'||url.searchParams.get('worker_id')!==identity.worker||url.searchParams.get('submission_id')!==identity.submission)return null;
+      // An older worker's receipt may name another deployment on this same host.
+      url=new URL(endpoint);
+      url.search=new URLSearchParams({action:'internal_complete',worker_id:identity.worker,
+        batch_id:identity.batch,request_id:identity.request,submission_id:identity.submission,
+        group_id:identity.group,study_id:identity.study,session_id:identity.session}).toString();
     } else if(url.origin!=='https://app.prolific.com'||url.pathname!=='/submissions/complete'||!url.searchParams.get('cc'))return null;
     return url.href;
   } catch(invalid){return null;}
@@ -1847,6 +1989,53 @@ function handoffVerifiedCompletion(receipt,identity,endpoint,onReady,onEvent) {
     return true;
   }
 
+  function showEarlierResponse(receipt,expected){
+    var identity=expected || {worker:getProlificPid(),request:receipt && receipt.request_id,batch:receipt && receipt.batch_id,
+      submission:receipt && receipt.submissionId,study:getQueryParam('STUDY_ID')||'',session:getQueryParam('SESSION_ID')||'',group:getQueryParam('group_id')||'G1'};
+    var url=receipt && verifiedCompletionURL(receipt,identity,APPS_SCRIPT_URL);
+    hideLoading();
+    q('#submit-overlay').classList.remove('show');
+    var panel=q('#main-container');
+    panel.innerHTML=url?
+      '<div style="max-width:720px;margin:60px auto"><h2>Your earlier response is saved</h2><p>You do not need to answer these questions again. If Prolific shows Awaiting review or Approved, you can close this tab.</p><p>If this submission is still active on Prolific, you can finish it there.</p><a id="earlier-completion">Continue to Prolific</a></div>':
+      '<div style="max-width:720px;margin:60px auto"><h2>Check your earlier submission</h2><p>If Prolific shows Awaiting review or Approved, leave that submission as it is. There is no need to repeat the questionnaire.</p><p>We could not verify a saved response for this visit. If you need help, message the researcher through Prolific and keep your browser data.</p></div>';
+    if(url)q('#earlier-completion').href=url;
+  }
+  var visitLookupPending=false;
+  function offerVisitAction(title,message,label,action){
+    hideLoading();
+    q('#submit-overlay').classList.remove('show');
+    var panel=q('#main-container'),heading=document.createElement('h2'),detail=document.createElement('p'),button=document.createElement('button');
+    panel.replaceChildren();heading.textContent=title;detail.textContent=message;button.type='button';button.textContent=label;
+    button.addEventListener('click',function(){button.disabled=true;action();},{once:true});
+    panel.append(heading,detail,button);
+  }
+  function checkEarlierVisit(pending,onOpen){
+    if(visitLookupPending)return;
+    visitLookupPending=true;
+    var m=pending && pending.meta, args={action:m?'resume_submission':'previous_visit',worker_id:getProlificPid(),
+      study_id:getQueryParam('STUDY_ID')||'',session_id:getQueryParam('SESSION_ID')||'',group_id:getQueryParam('group_id')||'G1'};
+    if(m)Object.assign(args,{batch_id:m.batchId,request_id:m.assignmentRequestId,submission_id:m.submissionId});
+    showLoading('Checking your earlier response');
+    jsonp(APPS_SCRIPT_URL+'?'+new URLSearchParams(args),function(r){
+      visitLookupPending=false;
+      if(m && r && r.code==='RESUME_OPEN_ASSIGNMENT'){
+        offerVisitAction('Your answers are on this browser',
+          'We could not find a submission for these answers. If this same submission is still active on Prolific, you can send your saved answers. If it was returned or timed out, leave it as it is.',
+          'My submission is still active — send saved answers',onOpen);return;
+      }
+      if(r && r.code==='LOOKUP_UNAVAILABLE'){
+        offerVisitAction('Check your submission again','We are still checking the original submission. You can try again without sending answers.',
+          'Check again',function(){checkEarlierVisit(pending,onOpen);});return;
+      }
+      var expected=m?{worker:args.worker_id,batch:args.batch_id,request:args.request_id,submission:args.submission_id,
+        group:args.group_id,study:args.study_id,session:args.session_id}:null;
+      showEarlierResponse(r && r.status==='finished'?r:null,expected);
+    },0,{maxRetries:5,onRetry:function(reason){
+      if(reason==='RESUME_ACCEPTED_SUBMISSION')showLoading('Your answers have reached us. Checking your saved response.');
+    }});
+  }
+  q('#previous-visit').addEventListener('click',function(){checkEarlierVisit(null);});
   function resumePendingSubmission() {
     if(isAnonymousLocalTest() && !localResumeAllowed) return showLocalTestOptions();
     var pending=null;
@@ -1871,38 +2060,43 @@ function handoffVerifiedCompletion(receipt,identity,endpoint,onReady,onEvent) {
     assignedBatch={batch_id:pending.meta.batchId,assignment_request_id:pending.meta.assignmentRequestId,submission_id:pending.meta.submissionId,
       group_id:pending.meta.groupId||getQueryParam('group_id')||'G1',pairs:pending.pair_responses.map(function(p){return {pair_id:p.pair_id,pair_order:p.pair_order};})};
     state.navigation={stage:'review',pairIndex:BATCH_SIZE-1,attrIndex:ATTRIBUTES.length-1};
-    submitData();return true;
+    if(isAnonymousLocalTest())submitData();
+    else checkEarlierVisit(pending,function(){submitViaResultPage(pending);});
+    return true;
   }
 
   q('#btn-agree').addEventListener('click', function() {
     if(!checkStudyEntry())return;
     if(resumePendingSubmission())return;
     if(!clientStorage.available()){showLoadingFailure('Your browser cannot save survey progress. Please enable site storage or use another browser before starting.');return;}
-    showPage('1');showLoading('Checking study availability');
-    jsonp(APPS_SCRIPT_URL+'?action=internal_test_info&study_id='+encodeURIComponent(getQueryParam('STUDY_ID')||'')+'&group_id='+encodeURIComponent(getQueryParam('group_id')||'G1'),function(info){
-      if(!info||info.backend_build!==SURVEY_BUILD||info.handoff_required!==true||info.coverage_ready!==true||info.storage_ready!==true){
-        assignmentPoolFull=true;q('#loading-guidance').style.display='none';q('#loading-spinner').style.display='none';q('#loading-title').textContent='Study temporarily unavailable';
-        q('#loading-error').textContent='This study is being updated. Please go back to Prolific and select Return. You do not need to wait here.';
-        q('#loading-error').style.color='#475569';q('#loading-error').style.display='block';q('#loading-reload').textContent='Back to Prolific';q('#loading-reload').style.display='inline-block';return;
-      }
-      hideLoading();showLoading('Checking study availability');requestAssignment();
-    });
+    showPage('1');showLoading('Preparing your questionnaire');
+    requestAssignment();
   });
 
   q('#btn-disagree').addEventListener('click', function() {
+    // Another tab for this same participation may already have started submission.
+    if(clientStorage.getItem(storageKey('pending_payload')) || clientStorage.getItem(storageKey('submission_pending'))){
+      offerVisitAction('Check your earlier submission',
+        'This browser has answers from this submission. You can check whether they have reached us. Leave any completed or returned submission on Prolific as it is.',
+        'Check saved answers',function(){if(!resumePendingSubmission())checkEarlierVisit(null);});
+      return;
+    }
     var saved = loadSavedProgress();
     var batchId = assignedBatch ? assignedBatch.batch_id : (saved ? saved.batch_id : '');
     var request=assignedBatch?assignedBatch.assignment_request_id:(saved?saved.request_id:'');
-    q('#main-container').innerHTML='<div style="text-align:center;padding:60px 20px;"><h2>Participation ended</h2><p>You have chosen not to participate. You may close this window and return the study on Prolific.</p><p id="release-status"></p></div>';
+    q('#main-container').innerHTML='<div style="text-align:center;padding:60px 20px;"><h2>Questionnaire closed</h2><p>If you already completed this study, leave your earlier Prolific submission as it is. If you are declining a new, active place, you can return it on Prolific.</p><p id="release-status"></p></div>';
     if(batchId&&request){
       q('#release-status').textContent='We are releasing your reserved place in the background. You do not need to wait.';
       var params={action:'abort',worker_id:getProlificPid(),batch_id:batchId,request_id:request,
         group_id:getQueryParam('group_id')||'G1',study_id:getQueryParam('STUDY_ID')||'',session_id:getQueryParam('SESSION_ID')||''};
       jsonp(APPS_SCRIPT_URL+'?'+new URLSearchParams(params),function(result){
-        if(result&&result.status==='aborted'){clearClientState();q('#release-status').textContent='Your reserved place has been released.';}
+        if(result&&result.status==='aborted' && result.batch_id===batchId){
+          if(clientStorage.getItem(storageKey('request_id'))===request && !clientStorage.getItem(storageKey('submission_pending')))clearClientState();
+          q('#release-status').textContent='Your reserved place has been released.';
+        }
         else q('#release-status').textContent='Your earlier response state has been retained for review.';
       });
-    }else clearClientState();
+    }
   });
 
   q('#demographics-next').addEventListener('click', function() {
