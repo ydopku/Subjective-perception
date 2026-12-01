@@ -427,7 +427,7 @@
 
   var assignedBatch = null;
   var assignmentRequestInFlight = false;
-  var assignmentPoolFull = false;
+  var loadingRetryAction = null;
   var assignmentResumeHint = false;
   var waitingForAssignmentAfterDemographics = false;
   var pairAssets = [];
@@ -525,10 +525,14 @@
 
   function checkStudyEntry() {
     if(studyEntryValid())return true;
-    showLoadingFailure('The study link is missing participant or study details. Please open the original questionnaire link from your Prolific study page. No task has been reserved.');
-    q('#loading-reload').textContent='Back to Prolific';
-    q('#loading-reload').onclick=function(){window.location.href='https://app.prolific.com/studies';};
+    showStudyLinkHelp('The study link is missing participant or study details. Please open the original questionnaire link from your Prolific study page. No task has been reserved.');
     return false;
+  }
+
+  function showStudyLinkHelp(message) {
+    showLoadingFailure(message);
+    q('#loading-reload').textContent='Open Prolific';
+    loadingRetryAction=function(){window.location.href='https://app.prolific.com/studies';};
   }
 
   function assignmentMatches(data, expected) {
@@ -768,10 +772,7 @@
 
   q('#loading-reload').textContent = 'Retry';
   q('#loading-reload').addEventListener('click', function() {
-    if (assignmentPoolFull) {
-      window.location.href = 'https://app.prolific.com/studies';
-      return;
-    }
+    if (loadingRetryAction) { loadingRetryAction(); return; }
     saveDemographicsDraft();
     if (!assignedBatch) {
       if (assignmentRequestInFlight) return;
@@ -786,6 +787,7 @@
   });
 
   function showLoading(title) {
+    loadingRetryAction = null;
     q('#loading-guidance').textContent = 'Keep this page open. It will continue automatically.';
     q('#loading-guidance').style.display = 'block';
     q('#loading-spinner').style.display = 'block';
@@ -804,6 +806,8 @@
   }
 
   function showLoadingFailure(message) {
+    loadingRetryAction = null;
+    q('#loading-reload').textContent = 'Retry';
     q('#loading-guidance').style.display = 'none';
     q('#loading-spinner').style.display = 'none';
     q('#loading-title').textContent = 'Loading problem';
@@ -863,23 +867,8 @@
     document.body.appendChild(scriptEl);
   }
 
-  function showStudyFull() {
-    q('#loading-guidance').style.display = 'none';
-    assignmentPoolFull = true;
-    waitingForAssignmentAfterDemographics = false;
-    q('#loading-title').textContent = 'No places available right now';
-    q('#loading-spinner').style.display = 'none';
-    q('#loading-error').textContent = 'All questionnaire places are currently filled or reserved. Check this submission on Prolific. If you already finished it, leave its status as it is. If this is a new, active submission you cannot start, you can return that submission.';
-    q('#loading-error').style.color = '#475569';
-    q('#loading-error').style.whiteSpace = 'pre-line';
-    q('#loading-error').style.display = 'block';
-    q('#loading-reload').textContent = 'Back to Prolific';
-    q('#loading-reload').style.display = 'inline-block';
-    q('#loading-overlay').style.display = 'flex';
-  }
-
   function requestAssignment() {
-    if (assignmentPoolFull || assignedBatch || assignmentRequestInFlight) return;
+    if (assignedBatch || assignmentRequestInFlight) return;
     if(!checkStudyEntry())return;
     if(!clientStorage.available()){showLoadingFailure('Your browser cannot save survey progress. Please enable site storage or use another browser before starting.');return;}
     assignmentRequestInFlight = true;
@@ -924,10 +913,21 @@
         q('#main-container').innerHTML='<div style="max-width:720px;margin:60px auto"><h2>This study is closed to new responses</h2><p>No new questionnaire was started. If you completed the study earlier, you can close this tab and leave your Prolific submission as it is.</p></div>';
         return;
       }
-      if(data&&data.code==='CLIENT_UPDATE_REQUIRED'){showLoadingFailure(data.message);q('#loading-reload').onclick=function(){window.location.reload();};return;}
-      if(data&&data.code==='STUDY_NOT_READY'){assignmentPoolFull=true;showLoadingFailure('This questionnaire is being updated. If you completed the study earlier, leave your Prolific submission as it is.');q('#loading-reload').textContent='Back to Prolific';return;}
-      if (data && data.code === 'NO_TASKS') {
-        showStudyFull();
+      if(data && (data.code==='CLIENT_UPDATE_REQUIRED' || data.code==='INVALID_ENTRY_IDENTITY')){
+        showStudyLinkHelp('Please reopen the original questionnaire link from your study on Prolific. If you still cannot start, contact the researcher through Prolific. Keep this tab and your browser data if you already started.');
+        return;
+      }
+      if(data && (data.code==='STUDY_NOT_READY' || data.code==='NO_TASKS')){
+        // A completed rejection ticket is immutable. Preserve the draft and
+        // never replace a newer request from another tab.
+        var completedTicket=data.code==='NO_TASKS' || (data.queue && data.queue.ticket);
+        if(completedTicket && clientStorage.getItem(storageKey('request_id'))===requestId){
+          var draft=loadDemographicsDraft();
+          clientStorage.removeItem(storageKey('request_id'));
+          var nextRequest=getOrCreateAssignmentRequestId();
+          if(draft)clientStorage.setItem(storageKey('demographics_draft'),JSON.stringify({request_id:nextRequest,demographics:draft}));
+        }
+        showLoadingFailure('We could not prepare a questionnaire place. Try again in this tab. If the problem continues, contact the researcher through Prolific.');
         return;
       }
       if (data && data.status === 'finished' && data.json_saved === true && data.receipt_verified === true) {
@@ -971,7 +971,7 @@
         });
         return;
       }
-      showLoadingFailure('Server Error' + (data && data.code ? ' [' + data.code + ']' : '') + ': ' + ((data && (data.error || data.message)) || 'No five-pair assignment is available.'));
+      showLoadingFailure('We could not open your questionnaire. Try again in this tab. If the problem continues, contact the researcher through Prolific and keep this tab open.');
     }
     runQueuedRequest({endpoint:APPS_SCRIPT_URL,kind:'assign',input:{worker_id:workerId,request_id:requestId,group_id:expected.group,study_id:expected.study,session_id:expected.session,frontend_build:SURVEY_BUILD,check_entry:'1'},
       validate:function(r){return r.status==='finished'||assignmentMatches(r,expected);},onComplete:receivedAssignment,onTerminal:receivedAssignment,
