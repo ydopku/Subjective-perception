@@ -121,6 +121,8 @@
     .check-img-wrap.selected { border-color: var(--accent); background: #eff6ff; box-shadow: 0 8px 16px rgba(37,99,235,0.15); }
     .check-img-wrap img { width: 100%; height: 300px; object-fit: contain; border-radius: 8px; background: #e2e8f0; }
     .check-label { margin-top: 12px; font-weight: 700; color: #64748b; font-size: 16px; }
+    .check-img-wrap.selected .check-label { color:#1d4ed8; }
+    .check-img-wrap:focus-visible { outline:3px solid #2563eb;outline-offset:2px; }
 
     /* Modal / Dialog */
     #msg-modal {
@@ -212,6 +214,8 @@
 .review-pair-images canvas{display:block;width:100%;aspect-ratio:16/9;border:1px solid #cbd5e1;border-radius:8px;background:#e2e8f0}
 .review-pair-label{text-align:center;font-weight:700;font-size:13px;color:#334155;margin-bottom:6px}
 .resume-note{display:none;margin:14px 0 0;padding:12px 14px;border:1px solid #bfdbfe;background:#eff6ff;border-radius:8px;color:#1e40af;font-size:14px}
+.leave-unused,.leave-unused:hover{background:transparent;color:#475569;text-decoration:underline;font-size:14px;padding:12px;box-shadow:none}
+.leave-unused[hidden]{display:none}
 @media(max-width:768px){
   .progress-strip{align-items:flex-start;flex-direction:column;gap:4px}
   .review-pair-images{grid-template-columns:1fr}
@@ -237,6 +241,7 @@
   <div id="loading-spinner" style="width:40px;height:40px;border:5px solid rgba(37,99,235,0.2);border-top-color:#2563eb;border-radius:50%;animation:spin 1s linear infinite;"></div>
   <div id="loading-error" style="display:none;margin-top:20px;color:#ef4444;font-weight:600;max-width:760px;text-align:center;padding:0 24px;"></div>
   <button id="loading-reload" type="button" style="display:none;margin-top:18px;padding:12px 22px;">Retry</button>
+  <button id="leave-before-images" class="leave-unused" type="button" hidden>Leave this study</button>
 </div>
 <style>@keyframes spin{to{transform:rotate(360deg)}}</style>
 
@@ -299,7 +304,7 @@
           <select id="education"><option value="">(optional)</option><option value="highschool">High school or lower</option><option value="bachelor">Bachelor</option><option value="master">Master</option><option value="phd">PhD</option></select>
         </div>
       </div>
-      <div class="buttons"><div></div><button id="demographics-next" type="button">Next: Start comparisons ▶</button></div>
+      <div class="buttons"><div><button id="leave-before-rating" class="leave-unused" type="button" hidden>Leave this study</button></div><button id="demographics-next" type="button">Next: Start comparisons ▶</button></div>
     </div>
   <div id="resume-note" class="resume-note">Previous progress was found for this assignment. After you confirm the participant information below, the survey will return to your last saved position.</div>
 
@@ -758,6 +763,7 @@
     qa('.page').forEach(function(page) { page.classList.remove('active'); });
     var page = q('#page-' + name);
     if (page) page.classList.add('active');
+    if(name==='1')q('#leave-before-rating').hidden=!canLeaveUnused();
     window.scrollTo(0, 0);
   }
 
@@ -797,6 +803,7 @@
   });
 
   function showLoading(title) {
+    q('#leave-before-images').hidden=true;
     loadingRetryAction = null;
     q('#loading-guidance').textContent = 'Keep this page open. It will continue automatically.';
     q('#loading-guidance').style.display = 'block';
@@ -812,10 +819,12 @@
   }
 
   function hideLoading() {
+    q('#leave-before-images').hidden=true;
     q('#loading-overlay').style.display = 'none';
   }
 
   function showLoadingFailure(message) {
+    q('#leave-before-images').hidden=true;
     loadingRetryAction = null;
     q('#loading-reload').textContent = 'Retry';
     q('#loading-guidance').style.display = 'none';
@@ -827,9 +836,31 @@
     q('#loading-overlay').style.display = 'flex';
   }
 
+  // An empty allocation is not a network failure. Never direct a returning
+  // participant to give up a submission or rotate a request with saved work.
+  function hasLocalWork(){
+    return ['progress','assignment_active','pending_payload','submission_pending','submission_post_started'].some(function(k){
+      return !!clientStorage.getItem(storageKey(k));
+    });
+  }
+
+  function showNoPlaces(){
+    showLoading('No questionnaires are available right now');
+    q('#loading-spinner').style.display='none';
+    q('#loading-guidance').textContent='We’re sorry. All image sets are currently reserved. If you have not started rating images, please return this study on Prolific. You do not need to wait or enter a completion code.';
+    q('#loading-error').textContent='If you already rated images, keep your original tab open and contact the researcher on Prolific.';
+    q('#loading-error').style.color='#334155';
+    q('#loading-error').style.display='block';
+    q('#loading-reload').textContent='Check availability again';
+    q('#loading-reload').style.display='inline-block';
+  }
+
   function jsonp(url, callback, retryCount, options) {
     retryCount = retryCount || 0;
     options = options || {};
+    if(options.stillValid && !options.stillValid()){
+      callback({status:'error',code:'LOCAL_STATE_CHANGED'});return;
+    }
     var cbName = 'cb_' + Math.random().toString(36).slice(2);
     var settled = false;
     var scriptEl = null;
@@ -928,6 +959,12 @@
         return;
       }
       if(data && (data.code==='STUDY_NOT_READY' || data.code==='NO_TASKS')){
+        if(hasLocalWork() || clientStorage.getItem(storageKey('request_id'))!==requestId){
+          showLoadingFailure('Keep your original tab open. We could not confirm your existing place. Please contact the researcher on Prolific before returning the study.');
+          q('#loading-reload').textContent='Check earlier response';
+          loadingRetryAction=function(){if(!resumePendingSubmission())checkEarlierVisit(null);};
+          return;
+        }
         // A completed rejection ticket is immutable. Preserve the draft and
         // never replace a newer request from another tab.
         var completedTicket=data.code==='NO_TASKS' || (data.queue && data.queue.ticket);
@@ -937,6 +974,7 @@
           var nextRequest=getOrCreateAssignmentRequestId();
           if(draft)clientStorage.setItem(storageKey('demographics_draft'),JSON.stringify({request_id:nextRequest,demographics:draft}));
         }
+        if(data.code==='NO_TASKS' && !isAnonymousLocalTest()){showNoPlaces();return;}
         showLoadingFailure('We could not prepare a questionnaire place. Try again in this tab. If the problem continues, contact the researcher through Prolific.');
         return;
       }
@@ -959,6 +997,7 @@
         document.body.dataset.batchId = data.batch_id || '';
         markAssignmentActive(data.assignment_request_id);
         initializeStateForBatch(data);
+        q('#leave-before-rating').hidden=!canLeaveUnused();
         pairAssets = new Array(BATCH_SIZE);
         pairLoadPromises = new Array(BATCH_SIZE);
         if (!waitingForAssignmentAfterDemographics) hideLoading();
@@ -977,6 +1016,7 @@
           console.warn('Pair 1 preload failed:', err);
           if (waitingForAssignmentAfterDemographics) {
             showLoadingFailure('The first street-image pair could not be loaded. Use Retry first. If the image still does not load, refresh this same tab once without clearing site data.');
+            q('#leave-before-images').hidden=!canLeaveUnused();
           }
         });
         return;
@@ -1212,6 +1252,7 @@
       }).catch(function() {
         if (revision !== pageRevision) return;
         showLoadingFailure('The required street images could not be loaded after several attempts. Use Retry first. If the images still do not load, refresh this same tab once without clearing site data.');
+        q('#leave-before-images').hidden=!canLeaveUnused();
       });
     }
 
@@ -1380,7 +1421,10 @@
     qa('.check-img-wrap').forEach(function(wrap) {
       var qn = wrap.dataset.qcQuestion;
       var answer = wrap.dataset.qcAnswer;
-      wrap.classList.toggle('selected', state.quality_check['q' + qn] === answer);
+      var selected=state.quality_check['q' + qn] === answer;
+      wrap.classList.toggle('selected',selected);
+      wrap.setAttribute('aria-pressed',String(selected));
+      wrap.querySelector('.check-label').textContent=(selected?'✓ ':'')+'Image '+answer;
     });
     qa('input[name="preference"]').forEach(function(radio) {
       radio.checked = radio.value === state.quality_check.preference;
@@ -1395,7 +1439,7 @@
     el.classList.add('answer-needed');
     el.setAttribute('tabindex', '-1');
     el.focus({preventScroll:true});
-    el.scrollIntoView({block:'center', behavior:'instant'});
+    el.scrollIntoView({block:selector==='#qc-classification'?'start':'center', behavior:'instant'});
   }
 
   function showQCPage() {
@@ -1439,7 +1483,9 @@
       qc.passed = false;
       saveProgress();
       diag('validation_blocked',{code:'QC_INCORRECT'});
-      showDialog('Data Quality Check Failed', 'One or more answers in the Environment Classification section do not match the intended categories. This may have been accidental, but please review the images and answer carefully.\n\nWarning: Please also make sure that all of your survey responses reflect your genuine judgments. Submissions showing clear random or careless responding may be rejected in accordance with Prolific submission guidelines.\n\nTo proceed, please correct the classification errors.', true, function() { focusRequiredField('#qc-classification'); });
+      showDialog('Please check the three image pairs',
+        'One or more selections do not match the requested category. In each row, choose the image that shows a rural (countryside) setting. Select the other image to change your choice.\n\nThe check mark shows your selection. Your personal preference is a separate question and can be any of the three options.',
+        false, function() { focusRequiredField('#qc-classification'); });
       return;
     }
     qc.passed = true;
@@ -1579,6 +1625,15 @@
   }
 
   function saveDemographicsFromForm() {
+    // A duplicate entry tab must not overwrite another tab's first ratings
+    // with its still-empty set when the participant presses Next.
+    if(assignedBatch && noRatings(state)){
+      var newer=loadSavedProgress();
+      if(savedStateMatchesBatch(newer,assignedBatch) && !noRatings(newer.state)){
+        showDialog('Progress found','You have already started rating images in another tab. Please continue there. If you closed it, refresh this tab to resume your saved answers.');
+        return false;
+      }
+    }
     var missing = [];
     if (!q('#user-id').value) missing.push('User ID');
     if (!q('#age').value) missing.push('Age');
@@ -2120,9 +2175,47 @@ function handoffVerifiedCompletion(receipt,identity,endpoint,onReady,onEvent) {
     requestAssignment();
   });
 
-  q('#btn-disagree').addEventListener('click', function() {
+  q('#btn-disagree').addEventListener('click',declineStudy);
+  // Only an explicit decision can release a place. Never infer withdrawal
+  // from navigation, a hidden tab, a failed request, or a slow reader.
+  function noRatings(s){
+    return s && Array.isArray(s.pair_responses) && s.pair_responses.length===BATCH_SIZE &&
+      s.pair_responses.every(function(p){return p && p.ratings && !Object.keys(p.ratings).length;});
+  }
+  function unusedReservation(batch,request){
+    var saved=loadSavedProgress();
+    return !!saved && saved.batch_id===batch && saved.request_id===request &&
+      clientStorage.getItem(storageKey('request_id'))===request &&
+      !['pending_payload','submission_pending','submission_post_started'].some(function(k){return !!clientStorage.getItem(storageKey(k));}) &&
+      noRatings(saved.state);
+  }
+  function canLeaveUnused(){
+    var saved=loadSavedProgress();
+    return !!assignedBatch && !isAnonymousLocalTest() && savedStateMatchesBatch(saved,assignedBatch) &&
+      unusedReservation(assignedBatch.batch_id,assignedBatch.assignment_request_id) && noRatings(state);
+  }
+  window.addEventListener('storage',function(e){
+    if(!assignedBatch || e.key!==storageKey('progress'))return;
+    if(!canLeaveUnused()){
+      q('#leave-before-images').hidden=true;
+      var link=q('#leave-before-rating');
+      if(link)link.hidden=true;
+    }
+  });
+  function leaveUnused(){
+    if(!canLeaveUnused() || !window.confirm('Leave before rating any images? Your place will be released and you will not be able to resume. You will also need to return the study on Prolific.'))return;
+    if(!canLeaveUnused())return;
+    pageRevision++;
+    waitingForAssignmentAfterDemographics=false;
+    hideLoading();
+    declineStudy();
+  }
+  q('#leave-before-rating').addEventListener('click',leaveUnused);
+  q('#leave-before-images').addEventListener('click',leaveUnused);
+  function declineStudy() {
     // Another tab for this same participation may already have started submission.
-    if(clientStorage.getItem(storageKey('pending_payload')) || clientStorage.getItem(storageKey('submission_pending'))){
+    if(clientStorage.getItem(storageKey('pending_payload')) || clientStorage.getItem(storageKey('submission_pending')) ||
+       clientStorage.getItem(storageKey('submission_post_started'))){
       offerVisitAction('Check your earlier submission',
         'This browser has answers from this submission. You can check whether they have reached us. Leave any completed or returned submission on Prolific as it is.',
         'Check saved answers',function(){if(!resumePendingSubmission())checkEarlierVisit(null);});
@@ -2131,20 +2224,35 @@ function handoffVerifiedCompletion(receipt,identity,endpoint,onReady,onEvent) {
     var saved = loadSavedProgress();
     var batchId = assignedBatch ? assignedBatch.batch_id : (saved ? saved.batch_id : '');
     var request=assignedBatch?assignedBatch.assignment_request_id:(saved?saved.request_id:'');
+    function stillUnused(){return unusedReservation(batchId,request) && (!assignedBatch || noRatings(state));}
+    var anotherTabStarted=!assignedBatch && (!savedBeforeAssignment ||
+      savedBeforeAssignment.batch_id!==batchId || savedBeforeAssignment.request_id!==request);
+    if(batchId && request && (anotherTabStarted || !stillUnused())){
+      q('#main-container').innerHTML='<h2>Questionnaire closed</h2><p>Your earlier progress has been kept in this browser. No answers were sent by closing this page. If you have already submitted on Prolific, leave that submission as it is. If you are withdrawing from an active study, please return it on Prolific.</p>';
+      return;
+    }
     q('#main-container').innerHTML='<div style="text-align:center;padding:60px 20px;"><h2>Questionnaire closed</h2><p>If you already completed this study, leave your earlier Prolific submission as it is. If you are declining a new, active place, you can return it on Prolific.</p><p id="release-status"></p></div>';
     if(batchId&&request){
-      q('#release-status').textContent='We are releasing your reserved place in the background. You do not need to wait.';
+      q('#release-status').textContent='Releasing your unused image set…';
       var params={action:'abort',worker_id:getProlificPid(),batch_id:batchId,request_id:request,
         group_id:getQueryParam('group_id')||'G1',study_id:getQueryParam('STUDY_ID')||'',session_id:getQueryParam('SESSION_ID')||''};
-      jsonp(APPS_SCRIPT_URL+'?'+new URLSearchParams(params),function(result){
+      var releaseUrl=APPS_SCRIPT_URL+'?'+new URLSearchParams(params);
+      // Only after explicit decline. An ordinary pagehide must never release a place.
+      // The original JSONP request may be cancelled when the participant closes the tab.
+      function finishLeaving(){
+        if(stillUnused())fetch(releaseUrl,{mode:'no-cors',keepalive:true,cache:'no-store',credentials:'omit'}).catch(function(){});
+      }
+      window.addEventListener('pagehide',finishLeaving,{once:true});
+      jsonp(releaseUrl,function(result){
+        window.removeEventListener('pagehide',finishLeaving);
         if(result&&result.status==='aborted' && result.batch_id===batchId){
-          if(clientStorage.getItem(storageKey('request_id'))===request && !clientStorage.getItem(storageKey('submission_pending')))clearClientState();
+          if(stillUnused())clearClientState();
           q('#release-status').textContent='Your reserved place has been released.';
         }
-        else q('#release-status').textContent='Your earlier response state has been retained for review.';
-      });
+        else q('#release-status').textContent='You can close this page. No further action is needed here.';
+      },0,{stillValid:stillUnused,maxRetries:3,timeout:8000});
     }
-  });
+  }
 
   q('#demographics-next').addEventListener('click', function() {
     if (!saveDemographicsFromForm()) {diag('validation_blocked',{code:'DEMOGRAPHICS_INCOMPLETE'});return;}
@@ -2167,6 +2275,12 @@ function handoffVerifiedCompletion(receipt,identity,endpoint,onReady,onEvent) {
   q('#finish').addEventListener('click', submitData);
 
   qa('.check-img-wrap').forEach(function(wrap) {
+    wrap.setAttribute('role','button');
+    wrap.setAttribute('aria-label','Row '+wrap.dataset.qcQuestion+', image '+wrap.dataset.qcAnswer);
+    wrap.tabIndex=0;
+    wrap.addEventListener('keydown',function(event){
+      if(event.key==='Enter'||event.key===' '){event.preventDefault();wrap.click();}
+    });
     wrap.addEventListener('click', function() {
       var key = 'q' + wrap.dataset.qcQuestion;
       q('#qc-row-' + wrap.dataset.qcQuestion).classList.remove('answer-needed');
