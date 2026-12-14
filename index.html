@@ -216,6 +216,12 @@
 .resume-note{display:none;margin:14px 0 0;padding:12px 14px;border:1px solid #bfdbfe;background:#eff6ff;border-radius:8px;color:#1e40af;font-size:14px}
 .leave-unused,.leave-unused:hover{background:transparent;color:#475569;text-decoration:underline;font-size:14px;padding:12px;box-shadow:none}
 .leave-unused[hidden]{display:none}
+#page-full{max-width:640px;margin:32px auto;line-height:1.55}
+#page-full h2{outline:none}
+#page-full ol{padding-left:1.4em;margin:10px 0}
+#page-full li+li{margin-top:6px}
+#page-full .definition-box{margin:20px 0;text-align:left}
+#unused-help{font-size:14px;color:#475569;line-height:1.5;text-align:center}
 @media(max-width:768px){
   .progress-strip{align-items:flex-start;flex-direction:column;gap:4px}
   .review-pair-images{grid-template-columns:1fr}
@@ -277,6 +283,20 @@
     <p>Opened this link after finishing the study? <button id="previous-visit" type="button">Check my earlier response</button></p>
   </div>
 
+  <div id="page-full" class="page" aria-labelledby="full-heading">
+    <h2 id="full-heading" tabindex="-1">No image sets are available</h2>
+    <p>We’re sorry. When someone leaves early, Prolific may offer their place before their image set is available again. There’s no need to wait or refresh.</p>
+    <div class="definition-box">
+      <strong>If you haven’t rated any images in this study</strong>
+      <ol>
+        <li>Switch back to the <strong>Prolific tab</strong> where you started this study.</li>
+        <li>Choose <strong>Cancel participation</strong> and confirm.</li>
+      </ol>
+      <p>Please don’t mark the study as completed. No answers were submitted from this page.</p>
+    </div>
+    <p><strong>Already rated images?</strong> Keep your original tab open and message the researcher on Prolific. If you already submitted, leave your submission as it is.</p>
+  </div>
+
   <div id="page-1" class="page">
       <h2>1. Participant Information</h2>
       <div class="row">
@@ -304,7 +324,7 @@
           <select id="education"><option value="">(optional)</option><option value="highschool">High school or lower</option><option value="bachelor">Bachelor</option><option value="master">Master</option><option value="phd">PhD</option></select>
         </div>
       </div>
-      <div class="buttons"><div><button id="leave-before-rating" class="leave-unused" type="button" hidden>Leave this study</button></div><button id="demographics-next" type="button">Next: Start comparisons ▶</button></div>
+      <div class="buttons"><div><button id="leave-before-rating" class="leave-unused" type="button" hidden>Leave this study and free my place</button></div><button id="demographics-next" type="button">Next: Start comparisons ▶</button></div>
     </div>
   <div id="resume-note" class="resume-note">Previous progress was found for this assignment. After you confirm the participant information below, the survey will return to your last saved position.</div>
 
@@ -332,6 +352,7 @@
       <button class="secondary" id="comparison-back" type="button">◀ Back</button>
       <button id="comparison-next" type="button">Next question ▶</button>
     </div>
+    <p id="unused-help" hidden>Leaving before your first rating? Choose <strong>Back</strong>, then <strong>Leave this study</strong> to free your place.</p>
   </div>
 
   <div id="page-qc" class="page">
@@ -845,14 +866,18 @@
   }
 
   function showNoPlaces(){
-    showLoading('No questionnaires are available right now');
-    q('#loading-spinner').style.display='none';
-    q('#loading-guidance').textContent='We’re sorry. All image sets are currently reserved. If you have not started rating images, please return this study on Prolific. You do not need to wait or enter a completion code.';
-    q('#loading-error').textContent='If you already rated images, keep your original tab open and contact the researcher on Prolific.';
-    q('#loading-error').style.color='#334155';
-    q('#loading-error').style.display='block';
-    q('#loading-reload').textContent='Check availability again';
-    q('#loading-reload').style.display='inline-block';
+    // A definitive empty result ends this entry. There is no queue to join.
+    clientStorage.removeItem(storageKey('assignment_pending'));
+    hideLoading();
+    showPage('full');
+    q('#full-heading').focus();
+    recordSurveyStage('entry','NO_PLACES_SHOWN');
+  }
+
+  function protectEarlierWork(){
+    showLoadingFailure('Keep your original tab open. We could not confirm your existing place. Please contact the researcher on Prolific before returning the study.');
+    q('#loading-reload').textContent='Check earlier response';
+    loadingRetryAction=function(){if(!resumePendingSubmission())checkEarlierVisit(null);};
   }
 
   function jsonp(url, callback, retryCount, options) {
@@ -960,9 +985,7 @@
       }
       if(data && (data.code==='STUDY_NOT_READY' || data.code==='NO_TASKS')){
         if(hasLocalWork() || clientStorage.getItem(storageKey('request_id'))!==requestId){
-          showLoadingFailure('Keep your original tab open. We could not confirm your existing place. Please contact the researcher on Prolific before returning the study.');
-          q('#loading-reload').textContent='Check earlier response';
-          loadingRetryAction=function(){if(!resumePendingSubmission())checkEarlierVisit(null);};
+          protectEarlierWork();
           return;
         }
         // A completed rejection ticket is immutable. Preserve the draft and
@@ -1185,6 +1208,8 @@
   }
 
   function setCurrentRating(value) {
+    if (staleUnusedTab()) return;
+    q('#unused-help').hidden=true;
     q('#dynamic-rating').classList.remove('answer-needed');
     var attr = ATTRIBUTES[currentAttrIndex];
     state.pair_responses[currentPairIndex].ratings[attr] = value;
@@ -1218,6 +1243,7 @@
     state.navigation = { stage: 'comparison', pairIndex: pairIndex, attrIndex: attrIndex };
     saveProgress();
     showPage('comparison');
+    q('#unused-help').hidden=pairIndex!==0 || attrIndex!==0 || !canLeaveUnused();
     var revision = pageRevision;
 
     var attr = ATTRIBUTES[attrIndex];
@@ -1288,6 +1314,7 @@
       return;
     }
     if (currentPairIndex === 0) {
+      if (staleUnusedTab()) return;
       state.navigation = { stage: 'demographics', pairIndex: 0, attrIndex: 0 };
       saveProgress();
       showPage('1');
@@ -1624,16 +1651,25 @@
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
   }
 
-  function saveDemographicsFromForm() {
-    // A duplicate entry tab must not overwrite another tab's first ratings
-    // with its still-empty set when the participant presses Next.
-    if(assignedBatch && noRatings(state)){
-      var newer=loadSavedProgress();
-      if(savedStateMatchesBatch(newer,assignedBatch) && !noRatings(newer.state)){
-        showDialog('Progress found','You have already started rating images in another tab. Please continue there. If you closed it, refresh this tab to resume your saved answers.');
-        return false;
-      }
+  // An idle first question must never overwrite another tab's saved rating
+  // with an empty draft on Back, making a used place appear releasable.
+  function staleUnusedTab(){
+    if(!assignedBatch || !noRatings(state))return false;
+    var newer=loadSavedProgress();
+    if(!savedStateMatchesBatch(newer,assignedBatch) ||
+       clientStorage.getItem(storageKey('request_id'))!==assignedBatch.assignment_request_id){
+      showDialog('Check your original tab','This tab no longer has the current reservation. If you already left or submitted, you can close this tab. Otherwise, continue in your original tab or contact the researcher on Prolific.');
+      return true;
     }
+    if(!noRatings(newer.state)){
+      showDialog('Progress found','You have already started rating images in another tab. Please continue there. If you closed it, refresh this tab to resume your saved answers.');
+      return true;
+    }
+    return false;
+  }
+
+  function saveDemographicsFromForm() {
+    if(staleUnusedTab())return false;
     var missing = [];
     if (!q('#user-id').value) missing.push('User ID');
     if (!q('#age').value) missing.push('Age');
@@ -2194,16 +2230,37 @@ function handoffVerifiedCompletion(receipt,identity,endpoint,onReady,onEvent) {
     return !!assignedBatch && !isAnonymousLocalTest() && savedStateMatchesBatch(saved,assignedBatch) &&
       unusedReservation(assignedBatch.batch_id,assignedBatch.assignment_request_id) && noRatings(state);
   }
+  // A browser exit can also be a refresh. Send a hint for a later idle check,
+  // never an abort. Returning to the survey replaces this view on the server.
+  window.addEventListener('pagehide',function(e){
+    if(e.persisted || assignmentResumeHint || savedBeforeAssignment || !assignedBatch ||
+       !assignedBatch.unused_view || !q('#page-1') || !canLeaveUnused())return;
+    var body=new URLSearchParams({transport:'unused_departure',unused_view:assignedBatch.unused_view,
+      worker_id:getProlificPid(),batch_id:assignedBatch.batch_id,request_id:assignedBatch.assignment_request_id,
+      group_id:assignedBatch.group_id,study_id:assignedBatch.study_id,session_id:assignedBatch.session_id});
+    try{
+      if(navigator.sendBeacon && navigator.sendBeacon(APPS_SCRIPT_URL,body))return;
+      fetch(APPS_SCRIPT_URL,{method:'POST',mode:'no-cors',credentials:'omit',keepalive:true,body:body}).catch(function(){});
+    }catch(ignore){}
+  });
   window.addEventListener('storage',function(e){
-    if(!assignedBatch || e.key!==storageKey('progress'))return;
+    if(e.key!==storageKey('progress') && e.key!==storageKey('assignment_active'))return;
+    var full=q('#page-full');
+    if(full && full.classList.contains('active') && hasLocalWork()){
+      full.classList.remove('active');
+      protectEarlierWork();
+      return;
+    }
+    if(!assignedBatch || !q('#main-container #page-1'))return;
     if(!canLeaveUnused()){
+      q('#unused-help').hidden=true;
       q('#leave-before-images').hidden=true;
       var link=q('#leave-before-rating');
       if(link)link.hidden=true;
     }
   });
   function leaveUnused(){
-    if(!canLeaveUnused() || !window.confirm('Leave before rating any images? Your place will be released and you will not be able to resume. You will also need to return the study on Prolific.'))return;
+    if(!canLeaveUnused() || !window.confirm('Leave without submitting? This frees your image set for someone else. You cannot resume. You will also need to select “Cancel participation” on Prolific.'))return;
     if(!canLeaveUnused())return;
     pageRevision++;
     waitingForAssignmentAfterDemographics=false;
@@ -2231,7 +2288,7 @@ function handoffVerifiedCompletion(receipt,identity,endpoint,onReady,onEvent) {
       q('#main-container').innerHTML='<h2>Questionnaire closed</h2><p>Your earlier progress has been kept in this browser. No answers were sent by closing this page. If you have already submitted on Prolific, leave that submission as it is. If you are withdrawing from an active study, please return it on Prolific.</p>';
       return;
     }
-    q('#main-container').innerHTML='<div style="text-align:center;padding:60px 20px;"><h2>Questionnaire closed</h2><p>If you already completed this study, leave your earlier Prolific submission as it is. If you are declining a new, active place, you can return it on Prolific.</p><p id="release-status"></p></div>';
+    q('#main-container').innerHTML='<div style="max-width:620px;margin:48px auto"><h2>Questionnaire closed</h2><p>If you are leaving an unfinished study, switch to your Prolific tab and select <strong>Cancel participation</strong>. Please don’t mark it as completed.</p><p>If you already completed this study, leave your submission as it is.</p><p id="release-status"></p></div>';
     if(batchId&&request){
       q('#release-status').textContent='Releasing your unused image set…';
       var params={action:'abort',worker_id:getProlificPid(),batch_id:batchId,request_id:request,
@@ -2249,7 +2306,7 @@ function handoffVerifiedCompletion(receipt,identity,endpoint,onReady,onEvent) {
           if(stillUnused())clearClientState();
           q('#release-status').textContent='Your reserved place has been released.';
         }
-        else q('#release-status').textContent='You can close this page. No further action is needed here.';
+        else q('#release-status').textContent='You can close this questionnaire tab. If you are leaving, remember to cancel participation on Prolific.';
       },0,{stillValid:stillUnused,maxRetries:3,timeout:8000});
     }
   }
