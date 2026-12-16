@@ -430,7 +430,7 @@
 (function() {
   'use strict';
 
-  const SURVEY_BUILD='v5-20261117-worker-17b';
+  const SURVEY_BUILD='refactor-R19';
   // Frontend revision: local-test-recovery-20261104 (backend protocol unchanged).
   const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzsOxY6cDkGBjAmCNNOougHioAdjNy4rnu9uBWC_a91TeM1On1l24SP3FCvrT3uQ-ok/exec';
   const BATCH_SIZE = 5;
@@ -1851,14 +1851,22 @@ function runQueuedRequest(config) {
     if(config.onState)config.onState(stage,r,Object.assign({},stats));
   }
   function cleanQuery(){clearTimeout(requestTimer);if(script)script.remove();script=null;inQuery=false;if(callback){var old=callback;window[old]=function(){};setTimeout(function(){delete window[old];},60000);callback='';}}
-  function stop(){stopped=true;clearTimeout(pollTimer);cleanQuery();window.removeEventListener('online',resume);document.removeEventListener('visibilitychange',resume);}
+  function stop(){stopped=true;clearTimeout(pollTimer);cleanQuery();window.removeEventListener('online',resume);document.removeEventListener('visibilitychange',resume);window.removeEventListener('pagehide',depart);}
+  var submissionBody=config.kind==='submit'?new URLSearchParams({transport:'queue_request',kind:'submit',reply:'ack',payload:JSON.stringify(input)}):null;
+  var leaving=false;
+  function depart(){
+    if(stopped || accepted || leaving || !submissionBody)return;
+    leaving=true;
+    // Use the same credential-free keepalive transport on hide and unload.
+    send(false,0);
+  }
   function send(wake, minResendMs = 15000){
     if(stopped)return;var now=Date.now();if(wake){if(now-lastWake<8000)return;lastWake=now;stats.wakes++;}else{if(now-lastSend<minResendMs)return;lastSend=now;stats.posts++;stats.directPosts++;}
     if (!wake && config.kind === 'submit' && stats.posts === 2) stats.firstRetryAt = now;
     var firstSubmit = !wake && config.kind === 'submit' && stats.posts === 1;
     if(!wake&&testFaults.dropFirstRequest&&!requestDropped){requestDropped=true;stats.injectedRequestDrops++;if(firstSubmit)firstSubmitTransportFailed=true;emit('reconnecting',{code:'INJECTED_REQUEST_DROP'});return;}
     if (!wake && config.kind === 'assign') postGraceUntil = now + 10000;
-    var body=new URLSearchParams({transport:wake?'queue_wake':'queue_request',kind:config.kind,reply:'ack',payload:JSON.stringify(wake?identity:input)});
+    var body=(!wake && submissionBody) || new URLSearchParams({transport:wake?'queue_wake':'queue_request',kind:config.kind,reply:'ack',payload:JSON.stringify(wake?identity:input)});
     // Opaque fetch completion is never interpreted as server acceptance.
     function settled() {
       if (wake || lastSend !== now || !postGraceUntil) return;
@@ -1874,7 +1882,7 @@ function runQueuedRequest(config) {
       settled();
       if (!stopped) emit('reconnecting',{code:'CONNECTION_RETRY'});
     }
-    try { window.fetch(config.endpoint,{method:'POST',mode:'no-cors',credentials:'omit',body:body}).then(settled,failed); }
+    try { window.fetch(config.endpoint,{method:'POST',mode:'no-cors',credentials:'omit',keepalive:!!submissionBody&&!wake,body:body}).then(settled,failed); }
     catch(error) { failed(); }
   }
   function schedule(ms){clearTimeout(pollTimer);if(!stopped)pollTimer=setTimeout(query,ms);}
@@ -1942,8 +1950,15 @@ function runQueuedRequest(config) {
     script.onerror=function(){finish({status:'pending',code:'STATUS_RETRY'});};
     requestTimer=setTimeout(function(){finish({status:'pending',code:'STATUS_RETRY'});},15000);document.body.appendChild(script);
   }
-  function resume(){if(!document.hidden&&!stopped){if(config.kind==='assign' && !accepted && !recoveryAfter)send(false);query();}}
+  function resume(){
+    if(document.hidden){depart();return;}
+    leaving=false;
+    if(stopped)return;
+    if(!accepted&&!recoveryAfter)send(false);
+    query();
+  }
   window.addEventListener('online',resume);document.addEventListener('visibilitychange',resume);
+  if(submissionBody)window.addEventListener('pagehide',depart);
   send(false);schedule(2500);
   return {stop:stop,metrics:function(){return Object.assign({},stats);}};
 }
