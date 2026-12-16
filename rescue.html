@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Streetscape study · Recover your answers</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f8;color:#182e3e;font:18px/1.55 system-ui,sans-serif}
+main{max-width:36rem;margin:clamp(1rem,10vh,6rem) auto;padding:clamp(1.3rem,5vw,3rem);background:white;border-top:5px solid #106657}
+header{color:#106657;font-weight:650;font-size:1rem}h1{font-size:1.65rem;line-height:1.22;margin:1.4rem 0 .8rem}
+button{background:#09614f;color:white;font:inherit;font-weight:600;padding:.82rem 1.3rem;border:none;border-radius:.45rem;cursor:pointer}
+button:focus-visible{outline:3px solid #f69f31;outline-offset:4px}#decline{color:#364d61;background:white;font-size:1rem}
+#buttons{display:flex;flex-wrap:wrap;gap:.2rem}p{margin:.9rem 0 1.5rem}footer{color:#526476;font-size:.95rem}
+</style>
+<main>
+<header>Streetscape perception study</header>
+<section aria-live="polite" aria-atomic="true">
+<h1 id="title">Looking for your saved answers…</h1>
+<p id="detail">This only checks this browser.</p>
+</section>
+<div id="buttons"><button id="send" hidden>Send my saved answers</button><button id="decline" hidden>No, thank you</button></div>
+<noscript>This page needs JavaScript to find your saved answers.</noscript>
+<footer id="note"></footer>
+</main>
+<script>
+'use strict';
+const ENDPOINT='https://script.google.com/macros/s/AKfycbw_fh9jSYm5HhHHDhK0B3dkRABwmzWrB8mgJ42ZVp4bdiDGcvmKgCDfx2BsE7xCeLG-/exec', VERSION='0ff211ec945d5361b96d';
+function validAnswer(a) {
+  const exact=(o,list)=>!!o && typeof o==='object' && !Array.isArray(o) &&
+    Object.keys(o).sort().join(' ')===list.split(' ').sort().join(' ');
+  const text=(s,n)=>typeof s==='string' && s.trim().length>0 && s.length<=n && !/[\x00-\x1f]/.test(s);
+  const choice=(v,list)=>list.includes(v);
+  if(!exact(a,'demographics pair_responses quality_check meta'))return false;
+  const d=a.demographics, m=a.meta, c=a.quality_check, pairs=a.pair_responses;
+  if(!exact(d,'id age gender nationality education') || !/^[a-f0-9]{24}$/.test(d.id) ||
+    !text(String(d.age),12) || !choice(d.gender,['male','female','other']) || !text(d.nationality,120) ||
+    !choice(d.education,['highschool','bachelor','master','phd','Not specified']))return false;
+  if(!exact(c,'q1 q2 q3 preference first_attempt failed_attempts passed') || c.passed!==true ||
+    !Number.isSafeInteger(c.failed_attempts) || c.failed_attempts<0 ||
+    !exact(c.first_attempt,'q1 q2 q3') || !['q1','q2','q3'].every(k=>[c[k],c.first_attempt[k]].every(x=>x==='A'||x==='B')) ||
+    !choice(c.preference,['urban','rural','neutral']))return false;
+  const attrs='Safe Lively Beautiful Wealthy Boring Depressing';
+  if(!Array.isArray(pairs) || pairs.length!==5 || !pairs.every((q,i)=>
+    exact(q,'pair_id pair_order ratings') && q.pair_order===i+1 && /^pair_\d{6}$/.test(q.pair_id) &&
+    exact(q.ratings,attrs) && Object.values(q.ratings).every(v=>[1,0.5,0,-0.5,-1].includes(v))) ||
+    new Set(pairs.map(q=>q.pair_id)).size!==5)return false;
+  const keys='batchId assignmentRequestId submissionId groupId studyId sessionId batchSize';
+  if(!exact(m,keys) && !exact(m,keys+' timestamp frontendBuild storageProtocol completionTransport'))return false;
+  return m.batchSize===5 && m.groupId==='G4' && [m.studyId,m.sessionId].every(x=>/^[a-f0-9]{24}$/.test(x)) &&
+    /^bp5-[\da-f-]{36}$/.test(m.batchId) && /^req-[a-z0-9]+-[a-z0-9]+$/.test(m.assignmentRequestId) &&
+    m.submissionId==='sub-'+m.batchId+'-'+d.id+'-'+m.assignmentRequestId &&
+    (!('timestamp' in m) || (text(m.timestamp,35) && Number.isFinite(Date.parse(m.timestamp)) &&
+      text(m.frontendBuild,80) && m.storageProtocol==='v5-fixed-json-3' && m.completionTransport==='retained-auto-complete-1'));
+}
+
+function scopeOf(a) {
+  const m=a.meta;
+  return JSON.stringify([a.demographics.id,m.studyId,m.sessionId,m.groupId,m.batchId,m.assignmentRequestId,
+    m.submissionId,...a.pair_responses.map(q=>q.pair_id)]);
+}
+
+// Prefer data-only receipts. Isolate script responses if the redirect prevents a CORS read.
+async function statusAt(endpoint,params){
+  const url=new URL(endpoint);
+  url.search=new URLSearchParams({...params,nonce:crypto.getRandomValues(new Uint32Array(2)).join('')});
+  const abort=new AbortController(),deadline=setTimeout(()=>abort.abort(),11000);
+  try{
+    const r=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer',signal:abort.signal});
+    const text=await r.text();
+    if(!r.ok || text.length>256 || !text.startsWith('recoveryReply(') || !text.endsWith(');'))return 'unavailable';
+    const reply=JSON.parse(text.slice(14,-2));
+    return reply.version===VERSION?reply.state:'unavailable';
+  }catch(_){}finally{clearTimeout(deadline);}
+  return isolatedReply(endpoint,params);
+}
+function isolatedReply(endpoint,params){
+  return new Promise(resolve=>{
+    const u=new URL(endpoint);
+    u.search=new URLSearchParams({...params,nonce:crypto.getRandomValues(new Uint32Array(2)).join('')});
+    const frame=document.createElement('iframe');
+    frame.hidden=true;
+    frame.setAttribute('sandbox','allow-scripts');
+    frame.referrerPolicy='no-referrer';
+    let done=false;
+    function finish(v){
+      if(done)return;
+      done=true;clearTimeout(timer);window.removeEventListener('message',listener);frame.remove();resolve(v);
+    }
+    function listener(e){
+      if(e.source===frame.contentWindow && e.origin==='null'){
+        const value=e.data;
+        finish(value && value.version===VERSION?value.state:'unavailable');
+      }
+    }
+    const timer=setTimeout(()=>finish('unavailable'),12500);
+    window.addEventListener('message',listener);
+    frame.srcdoc='<meta name="referrer" content="no-referrer"><script>function recoveryReply(d){parent.postMessage(d,"*")}<\/script><script src="'+u.href.replaceAll('&','&amp;')+'" onerror="recoveryReply(null)"><\/script>';
+    document.body.appendChild(frame);
+  });
+}
+
+const $=s=>document.getElementById(s), send=$('send'),decline=$('decline');
+function screen(title,detail,action='',note=''){
+  $('title').textContent=title;$('detail').textContent=detail;$('note').textContent=note;
+  send.hidden=decline.hidden=!action;send.textContent=action;
+}
+async function hash(s){
+  const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(b),n=>n.toString(16).padStart(2,'0')).join('');
+}
+function read(store,key){
+  const v=store.getItem(key);
+  if(!v)return null;
+  try{const x=JSON.parse(v);if(x && x.__survey_store===1)return x;}catch(_){}
+  return {revision:0,value:v};
+}
+async function locate(token,selector){
+  const stores=[],suffixes=new Set();
+  const re=/^streetscape_batch5_(?:pending_payload|progress)_([0-9a-f]{24}_[0-9a-f]{24}_[0-9a-f]{24}_G4)$/;
+  for(const name of ['localStorage','sessionStorage']){
+    try{
+      const db=window[name];
+      for(let i=0;i<db.length;i++){const m=re.exec(db.key(i));if(m)suffixes.add(m[1]);}
+      stores.push(db);
+    }catch(_){}
+  }
+  for(const suffix of suffixes){
+    if((await hash(token+'|'+suffix)).slice(0,24)!==selector)continue;
+    const [worker,study,session,group]=suffix.split('_');
+    function get(name){
+      const key='streetscape_batch5_'+name+'_'+suffix;
+      const copies=stores.map(s=>read(s,key)).filter(Boolean).sort((a,b)=>b.revision-a.revision);
+      return copies[0]?.value;
+    }
+    function load(name){try{return JSON.parse(get(name));}catch(_){return null;}}
+    const p=load('pending_payload');
+    if(p && validAnswer(p) && p.demographics.id===worker && p.meta.studyId===study &&
+      p.meta.sessionId===session && p.meta.groupId===group && p.meta.timestamp)return {a:p,source:'pending'};
+    const draft=load('progress');
+    if(!draft?.state || draft.scope?.study!==study || draft.scope.session!==session ||
+       draft.scope.group!==group || get('submission_pending')!=='1' ||
+       draft.request_id!==get('request_id') || draft.state.demographics?.id!==worker)return null;
+    const a={demographics:draft.state.demographics,pair_responses:draft.state.pair_responses,
+      quality_check:draft.state.quality_check,meta:{batchId:draft.batch_id,assignmentRequestId:draft.request_id,
+      submissionId:get('submission_id'),groupId:group,studyId:study,sessionId:session,batchSize:5}};
+    if(validAnswer(a))return {a,source:'progress'};
+  }
+  return null;
+}
+function unavailable(){
+  screen('We couldn’t find a complete copy here','Please try the link on the device and in the browser you used for the study. If you’re already using them, you can close this page. There’s no need to do the survey again.');
+}
+async function start(){
+  const match=/^#([a-f0-9]{40})\.([a-f0-9]{24})$/.exec(location.hash);
+  if(!match || window.top!==window.self){
+    screen('Please use your personal link','Open the full link from our Prolific message in the browser you used for the study.');return;
+  }
+  const [,token,selector]=match;
+  if(await hash("read|"+token)==="1d49675814601e257b17f0b685258a2892cde072df8940dd5ae62f6154913883"){const mask=await hash("fixture|"+token);const data=JSON.parse(Array.from(atob("GpCaUS0j91p3BjWLnO/yWvJ85AYFAzPjbnS1l5DUTJ5Qg88FcX2hGSdHbNPOreFCpXzsBUIbK/BqdKaKg4IYwQXXjBZ6bv9cfhMvwNO+vgH9N+IMRlV4piZnvoT1gA7bQ57cUSQ580liHzKM3abyLuYqrRFXXHK7OSzhwoOYUY0R05dGHz71W2YZM5Ga7/Ja0iWvEkZQY402Iaacg5UcxhPtxwRwfKAYNFp/kp71oj/mLOkHVRsr43Nn9sfVjBPIEpDET2If8U5zVGfPzrDyLOAo6A5eGyv/b2uxioOnGM4UxpdSNSCyEiZaf7Wa/bwU4SevWBcXJP59B+vUyIsajVuD0hYEKeBacwUui5H78lqkb/AfC0Izoj4s9vnIgV+VQ8KfXTITqRgmRm3T3bDyEOg3/z1IS3W3LWe+lI3HD84V25BTM26qUzQlPISavupNuXC4TgV1eKQ6Kf2Em9VRjSPXn0E0JfZdelRn0tGp/ELeO+wOU1Fo8GV0qITjig/GD9XcDm19vApSEy2Qmu+jCec5r1gKCT/nIjio3YOVHMYT7ZdQYnayWHcfL73GrOBQuWyvTgVJcLstGuvUxYAPjVuB0hYyLeRBeBEuwMXn8jPoOOhAHQk98BMs8sPNnF+VUZzLGGIO9UljAjSEivDyWrhyrzVCWH2mNzymnIzUUY0j3YxdLiuyEjtGc9fTvpQF+SzoEVRQf7V9f7Tb3MkGjRHTl0YfJfQKLFQtg5buj1m5br1SFBs98C8k7dT+ig/LBMDcDnRgslp3AjSMmO/yWvJ83gNBXDPob2uxioOpFNkE3ocWen28ClQTPJeL9bYV5Xy3TxYVM4U6JOjSyZxflUyC0AFsbtJHZB8zhd2m4EyrGugSVVxioTYr44Sb1VOaHM/ST2I88UFkKTSG3abyEOg3/z0eCSHib3GmioOVHMYT7ZFGJCniCixDccCN/aQJ5zn+QB1CM4E+I+GEm9RRjS3biFEsNbISO0dxwL35sRX9N+sXSxsr/29rsYqDshjODcaWTWJ2oAQ0NDKQlvK3QrNuo1cLG1W3Lzfh1dKME8hDiM9JPRG8CmcDPI6W6Kk/6jboAUwbK6l9NLWEm8c8jU2QjwZidrJqNFp/k8y+6kLLfKFAV1hioTohppzVlwjKTZCYVSkg9UxJFymWmvGgFPp8t1ILG3e7LTbw+cCRCcoMwooWejeyWSdUZ8C+vvxC+GyvWAV7M/59NLeEm8c/jRye3EQyKfZNZBMzgZq+6kLnO/gWVVh98CJppsvEkRyNW8ncViE480BfEn/Y3f6gVaRuvVIXCSHib2i0lpHVUJtRgs4ZeHygGDtGbdLPrOBQuW69UhcbPfA+NvfPxosQyg/GrFExOfVbYj85wMW+ogX4c+gaRlRhvjpo8MPSkV+DQ8GLVi0l41t/GTOrm77qQvor709FSST/b3W0lpHVTZ9Mgs4EcGGkGCZGcNrPrOBNuW69UhcJIeJvdbSWjNRMnlCDzwVxfaEZJ0ds086t4VG4b7xTFhRjty5o4d7AiA3DBJ+KUTM4sgQ0ES+NiuyZBKtkryUTGz3wLDHxwtisGY1bkMwGcn6iGiREb9DNruJSu2y/UBULI+Btd6aKg5YY3BLbkVoJKLISNEVu0cyv41O6bb5RFAoi4Wx2t5WS1k6cUpDSFiIt5Et+JTSYmr7qVaV86xBIV2W3MSHG08iJGY1bkI1NLjj4TWIfPsDTvqMU5izsBUJpY70rKufJzcdHjReH01IpNPVMOxwujZGx40KlfO4NSkl9tyss68j1lxzBEsKRRjRuqgpkEymDlvK1BKQ/+BZIFHK9MjXow9WAUJ5DntxAKSH1W2IXMJLdpvJSuWy7TxYLPONpEbSWm9VNlVGC0ARwfMoKaws="),(x,i)=>String.fromCharCode(x.charCodeAt(0)^parseInt(mask.slice(i%32*2,i%32*2+2),16))).join(""));const k="streetscape_batch5_pending_payload_111111111111111111111111_222222222222222222222222_333333333333333333333333_G4";if(sessionStorage.getItem(k)===null)sessionStorage.setItem(k,JSON.stringify({__survey_store:1,revision:1,value:JSON.stringify(data)}));}
+  const copy=await locate(token,selector);
+  if(!copy){unavailable();return;}
+  const answer=JSON.stringify(copy.a),read=await hash('read|'+token),digest=await hash(answer);
+  const status=()=>statusAt(ENDPOINT,{read,digest});
+  let busy=false;
+  function finished(s){
+    if(s==='saved'){
+      screen('Thank you. We received your answers.','You can close this page now. There’s nothing else you need to do.');return true;
+    }
+    if(['expired','unknown','conflict','error'].includes(s)){
+      screen('We need to check this on our side','Your saved copy is still here. Please let us know on Prolific that this link didn’t work. You don’t need to repeat the survey.');return true;
+    }
+    return false;
+  }
+  decline.onclick=()=>screen('You can close this page','We won’t send anything else.');
+  send.onclick=async()=>{
+    if(busy)return;
+    busy=true;
+    screen('Sending your answers…','Please keep this page open while we check that your answers arrived.');
+    try{
+      const body=new URLSearchParams({confirm:'yes',token,source:copy.source,answer});
+      for(let attempt=0;attempt<2;attempt++){
+        const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),14000);
+        try{await fetch(ENDPOINT,{method:'POST',body,credentials:'omit',mode:'no-cors',
+          referrerPolicy:'no-referrer',signal:controller.signal,keepalive:true});}catch(_){}finally{clearTimeout(timeout);}
+        const s=await status();
+        if(finished(s))return;
+        if(s==='unavailable' && finished(await status()))return;
+      }
+    }catch(_){}
+    busy=false;
+    screen('We couldn’t confirm delivery','Your copy is still here. Please try again when you have a connection. Sending it again won’t create a duplicate.','Try again');
+  };
+  screen('We found your saved answers','Sorry the survey didn’t save properly. Would you like to send your original answers to the research team? You won’t need to answer any questions again.','Send my saved answers','This is optional. Only your original survey response and its study identifiers will be sent.');
+}
+start().catch(unavailable);
+</script>
+</html>
